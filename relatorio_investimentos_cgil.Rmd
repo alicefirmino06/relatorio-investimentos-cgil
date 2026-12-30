@@ -1,0 +1,240 @@
+---
+title: "Autorizações de Residência e Investimentos"
+subtitle: "Resoluções Normativas nº 13 e nº 36 (CGIL/OBMigra)"
+author: "Alice Firmino"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+lang: pt-BR
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    code_folding: hide
+---
+
+```{css, echo=FALSE}
+body { font-family: 'Segoe UI', Roboto, Arial, sans-serif; line-height: 1.6; color: #2c3e50; }
+h1, h2, h3 { color: #1a365d; font-weight: 600; }
+.table { font-size: 0.9em; }
+.table td { white-space: nowrap; }
+.table thead th { background-color: #1a365d !important; color: #fff !important; }
+caption { color: #1a365d; font-weight: 600; }
+.resumo-box { background: #f4f7fb; border-left: 4px solid #2b6cb0; border-radius: 4px; padding: 12px 16px; margin-bottom: 20px; }
+```
+
+```{r parametros}
+# Altere o ano e o trimestre para gerar outro relatório
+ano_referencia       <- 2025
+trimestre_referencia <- 3
+top_n                <- 10   # países/UFs exibidos antes de "Outros"
+```
+
+```{r preparacao, include=FALSE}
+# Instala os pacotes que faltarem e carrega todos
+pacotes <- c("dplyr", "knitr", "kableExtra", "stringr")
+
+for (pacote in pacotes) {
+  if (!require(pacote, character.only = TRUE)) {
+    install.packages(pacote, repos = "https://cran.rstudio.com/")
+    library(pacote, character.only = TRUE)
+  }
+}
+
+opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+anos        <- c(ano_referencia - 1, ano_referencia)
+trimestres  <- seq_len(trimestre_referencia)
+periodo     <- if (trimestre_referencia == 1) "1º trimestre" else
+  paste0("1º ao ", trimestre_referencia, "º trimestre")
+
+# ---- Leitura ----
+# Lê todos os arquivos .csv da mesma pasta deste relatório
+arquivos <- list.files(pattern = "\\.csv$", ignore.case = TRUE)
+if (length(arquivos) == 0) stop("Nenhum arquivo .csv foi encontrado.")
+
+ler_csv <- function(arquivo) {
+  linhas      <- readLines(arquivo, warn = FALSE)
+  codificacao <- if (all(validUTF8(linhas))) "UTF-8-BOM" else "latin1"
+  separador   <- if (grepl(";", linhas[1])) ";" else ","
+
+  dados <- read.csv(arquivo, sep = separador, fileEncoding = codificacao,
+                    colClasses = "character", check.names = FALSE)
+
+  necessarias <- c("andamento", "amparo_legal", "modalidade", "mes", "ano",
+                   "valor_investimento_ajustado", "uf_estrangeiro", "pais")
+  faltando <- setdiff(necessarias, names(dados))
+  if (length(faltando) > 0) {
+    stop("Colunas ausentes em ", arquivo, ": ", paste(faltando, collapse = ", "))
+  }
+  dados[necessarias]
+}
+
+brutos <- bind_rows(lapply(arquivos, ler_csv)) %>%
+  mutate(ano = as.integer(ano), mes = as.integer(mes),
+         trimestre = ceiling(mes / 3))
+
+# Interrompe se faltar algum mês do período (evita tabelas com zeros indevidos)
+esperado <- expand.grid(mes = seq_len(3 * trimestre_referencia), ano = anos)
+ausentes <- anti_join(esperado, distinct(brutos, ano, mes), by = c("ano", "mes"))
+if (nrow(ausentes) > 0) {
+  stop("Faltam dados para: ", paste(ausentes$mes, ausentes$ano, sep = "/", collapse = ", "))
+}
+
+# ---- Tratamento e filtros ----
+nome_proprio <- function(x) {
+  x <- str_to_title(x, locale = "pt")
+  gsub(" (De|Da|Do|Das|Dos|E) ", " \\L\\1 ", x, perl = TRUE)
+}
+
+tratar_valor <- function(x) {
+  x <- gsub("R\\$|\\s", "", x)
+  com_virgula <- grepl(",", x)
+  x[com_virgula] <- gsub(".", "", x[com_virgula], fixed = TRUE)
+  as.numeric(sub(",", ".", x, fixed = TRUE))
+}
+
+base <- brutos %>%
+  filter(toupper(trimws(modalidade)) != "CNIG",
+         toupper(trimws(andamento)) == "DEFERIDO",
+         ano %in% anos,
+         trimestre %in% trimestres) %>%
+  mutate(
+    valor = tratar_valor(valor_investimento_ajustado),
+    pais  = toupper(trimws(pais)),
+    pais  = case_when(pais == "" ~ "NÃO INFORMADO",
+                      pais %in% c("GRÃ-BRETANHA", "INGLATERRA") ~ "REINO UNIDO",
+                      TRUE ~ pais),
+    pais  = nome_proprio(pais),
+    uf    = ifelse(trimws(uf_estrangeiro) == "", "Não Informado", trimws(uf_estrangeiro))
+  )
+
+# Considera só a resolução citada no início do amparo legal
+# (ex.: "RESOLUÇÃO NORMATIVA 30/2018 - ... (RN 13/2017)" não entra na RN 13)
+filtrar_rn <- function(dados, numero) {
+  padrao <- paste0("^\\s*(RESOLU[^ ]+ NORMATIVA|RN)\\s*(N[^0-9]{0,3})?", numero, "(?![0-9])")
+  filter(dados, grepl(padrao, amparo_legal, ignore.case = TRUE, perl = TRUE))
+}
+
+rn13 <- filtrar_rn(base, 13)
+rn36 <- filtrar_rn(base, 36)
+
+# ---- Função das tabelas ----
+tabela <- function(dados, grupo, medida, titulo) {
+  if (nrow(dados) == 0) return(asis_output("Nenhum registro no período."))
+
+  dados$categoria <- dados[[grupo]]
+  dados$x <- if (medida == "valor") coalesce(dados$valor, 0) else 1
+
+  # Maiores categorias somando os dois anos; empates em ordem alfabética
+  maiores <- dados %>%
+    group_by(categoria) %>%
+    summarise(total = sum(x), .groups = "drop") %>%
+    arrange(desc(total), categoria) %>%
+    slice_head(n = top_n) %>%
+    pull(categoria)
+
+  dados$categoria[!dados$categoria %in% maiores] <- "Outros"
+  linhas <- c(maiores, if ("Outros" %in% dados$categoria) "Outros")
+
+  # Cubo categoria x ano x trimestre (já preenche combinações vazias com zero)
+  cubo <- xtabs(x ~ factor(categoria, linhas) + factor(ano, anos) +
+                  factor(trimestre, trimestres), data = dados)
+
+  # Colunas intercaladas: 1º tri (anterior, referência), 2º tri (...), etc.
+  valores <- matrix(cubo, nrow = length(linhas))
+  if (trimestre_referencia >= 2) {
+    valores <- cbind(valores, matrix(apply(cubo, c(1, 2), sum), nrow = length(linhas)))
+  }
+  valores <- rbind(valores, colSums(valores))
+
+  texto <- apply(valores, 2, formatC, format = "f", big.mark = ".",
+                 decimal.mark = ",", digits = if (medida == "valor") 2 else 0)
+  final <- data.frame(c(linhas, "Total"), texto)
+
+  blocos <- paste0(trimestres, "º Trimestre")
+  if (trimestre_referencia >= 2) {
+    blocos <- c(blocos, if (trimestre_referencia == 4) "Total Anual" else "Total Acumulado")
+  }
+
+  saida <- kable(final,
+                 col.names = c(if (grupo == "pais") "País" else "UF",
+                               rep(anos, length(blocos))),
+                 caption = titulo, row.names = FALSE,
+                 align = c("l", rep("r", ncol(valores)))) %>%
+    kable_styling(bootstrap_options = c("striped", "hover", "condensed", "responsive")) %>%
+    add_header_above(c(" " = 1, setNames(rep(2, length(blocos)), blocos))) %>%
+    row_spec(nrow(final), bold = TRUE, background = "#e2e8f0") %>%
+    footnote(general = "Fonte: CGIL/OBMigra. Elaboração própria.", general_title = "")
+
+  if ("Outros" %in% linhas) {
+    saida <- row_spec(saida, length(linhas), italic = TRUE, color = "#4a5568")
+  }
+  saida
+}
+```
+
+<div class="resumo-box">
+<strong>Período:</strong> `r periodo` de `r anos[1]` e `r anos[2]`.
+Autorizações <strong>deferidas</strong>, exceto modalidade CNIg.
+Cada tabela mostra os <strong>`r top_n` maiores</strong> países ou UFs; os demais estão em <strong>Outros</strong>.
+</div>
+
+# Resolução Normativa nº 13 {.tabset}
+
+## Países · Quantidade
+
+```{r tab_8_1}
+tabela(rn13, "pais", "quantidade",
+       paste("Tabela 8.1 - Número de autorizações pela RN 13, por trimestre, segundo os", top_n, "principais países"))
+```
+
+## UFs · Quantidade
+
+```{r tab_8_2}
+tabela(rn13, "uf", "quantidade",
+       paste("Tabela 8.2 - Número de autorizações pela RN 13, por trimestre, segundo as", top_n, "principais UFs"))
+```
+
+## Países · Investimento
+
+```{r tab_8_3}
+tabela(rn13, "pais", "valor",
+       paste("Tabela 8.3 - Valor dos investimentos (em R$) pela RN 13, por trimestre, segundo os", top_n, "principais países"))
+```
+
+## UFs · Investimento
+
+```{r tab_8_4}
+tabela(rn13, "uf", "valor",
+       paste("Tabela 8.4 - Valor dos investimentos (em R$) pela RN 13, por trimestre, segundo as", top_n, "principais UFs"))
+```
+
+# Resolução Normativa nº 36 {.tabset}
+
+## Países · Quantidade
+
+```{r tab_8_5}
+tabela(rn36, "pais", "quantidade",
+       paste("Tabela 8.5 - Número de autorizações pela RN 36, por trimestre, segundo os", top_n, "principais países"))
+```
+
+## UFs · Quantidade
+
+```{r tab_8_6}
+tabela(rn36, "uf", "quantidade",
+       paste("Tabela 8.6 - Número de autorizações pela RN 36, por trimestre, segundo as", top_n, "principais UFs"))
+```
+
+## Países · Investimento
+
+```{r tab_8_7}
+tabela(rn36, "pais", "valor",
+       paste("Tabela 8.7 - Valor dos investimentos (em R$) pela RN 36, por trimestre, segundo os", top_n, "principais países"))
+```
+
+## UFs · Investimento
+
+```{r tab_8_8}
+tabela(rn36, "uf", "valor",
+       paste("Tabela 8.8 - Valor dos investimentos (em R$) pela RN 36, por trimestre, segundo as", top_n, "principais UFs"))
+```
